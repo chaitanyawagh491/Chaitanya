@@ -228,9 +228,12 @@ class DiagnosticsService:
         """
         provider = config.ACTIVE_PROVIDER.lower()
         model = config.ACTIVE_MODEL
-        key = config.get_api_key(provider)
+        if provider == "gemini":
+            has_key = bool(config.get_gemini_api_keys())
+        else:
+            has_key = bool(config.get_api_key(provider))
 
-        if not key:
+        if not has_key:
             return {
                 "status": "Configuration missing",
                 "provider": provider,
@@ -284,6 +287,7 @@ class DiagnosticsService:
                     "TIMEOUT": "Request timed out",
                     "EMPTY_RESPONSE": "Response parsing failed",
                     "INVALID_RESPONSE_FORMAT": "Response parsing failed",
+                    "INVALID_REQUEST": "Invalid API request",
                     "MISSING_KEY": "Configuration missing"
                 }
                 status_label = status_map.get(result.error_code, "API request failed")

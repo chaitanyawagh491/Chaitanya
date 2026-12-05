@@ -43,7 +43,7 @@ def ensure_test_server():
             pass
         time.sleep(0.1)
 
-def test_activation_window_lifecycle_and_navigation():
+def test_activation_window_lifecycle_and_navigation(tmp_path):
     ensure_test_server()
     # Use real handler pointing to live server
     handler = KeyAuthHandler(
@@ -53,7 +53,12 @@ def test_activation_window_lifecycle_and_navigation():
         data_dir=config.LOG_DIR
     )
 
-    
+    orig_settings_file = config.SETTINGS_FILE
+    orig_log_dir = config.LOG_DIR
+    orig_keys = dict(config.API_KEYS)
+    orig_provider = config.ACTIVE_PROVIDER
+    orig_model = config.ACTIVE_MODEL
+
     boot = BootSequence(config.CURRENT_VERSION)
     boot.begin("TestBoot")
     boot.ok("Ready")
@@ -92,6 +97,39 @@ def test_activation_window_lifecycle_and_navigation():
         for tab in ["dash", "sub", "pref", "notes", "diag", "admin"]:
             app._navigate_to(tab)
             assert app._current_tab == tab
+
+        # Verify PreferencesView has three separate masked Gemini API key fields + OpenAI/OpenRouter
+        from ui.views.settings import PreferencesView
+        pref_view = app._views["pref"]
+        assert isinstance(pref_view, PreferencesView)
+        assert pref_view._ent_gemini_key_1.cget("show") == "*" or pref_view._ent_gemini_key_1._pre_placeholder_arguments.get("show") == "*"
+        assert pref_view._ent_gemini_key_2.cget("show") == "*" or pref_view._ent_gemini_key_2._pre_placeholder_arguments.get("show") == "*"
+        assert pref_view._ent_gemini_key_3.cget("show") == "*" or pref_view._ent_gemini_key_3._pre_placeholder_arguments.get("show") == "*"
+        assert pref_view._ent_openai_key.winfo_exists()
+        assert pref_view._ent_openrouter_key.winfo_exists()
+
+        # Verify saving & loading independent Gemini keys using isolated temp settings file
+        config.LOG_DIR = tmp_path
+        config.SETTINGS_FILE = tmp_path / "settings.json"
+        pref_view._ent_gemini_key_1.delete(0, "end")
+        pref_view._ent_gemini_key_1.insert(0, "ui_key_one")
+        pref_view._ent_gemini_key_2.delete(0, "end")
+        pref_view._ent_gemini_key_2.insert(0, "ui_key_two")
+        pref_view._ent_gemini_key_3.delete(0, "end")
+        pref_view._ent_gemini_key_3.insert(0, "ui_key_three")
+        pref_view._save_preferences()
+        assert config.get_api_key("gemini") == "ui_key_one"
+        assert config.get_api_key("gemini_2") == "ui_key_two"
+        assert config.get_api_key("gemini_3") == "ui_key_three"
+
+        # Toggle show/hide on Gemini Key 1
+        toggle_btn = pref_view._gemini_toggle_buttons[1]
+        PreferencesView._toggle_key_visibility(pref_view._ent_gemini_key_1, toggle_btn)
+        assert pref_view._ent_gemini_key_1.cget("show") == ""
+        assert toggle_btn.cget("text") == "Hide"
+        PreferencesView._toggle_key_visibility(pref_view._ent_gemini_key_1, toggle_btn)
+        assert pref_view._ent_gemini_key_1.cget("show") == "*"
+        assert toggle_btn.cget("text") == "Show"
             
         # Test logout flow
         app._logout()
@@ -99,6 +137,12 @@ def test_activation_window_lifecycle_and_navigation():
         assert app.logged_in is False
         
     finally:
+        config.SETTINGS_FILE = orig_settings_file
+        config.LOG_DIR = orig_log_dir
+        config.API_KEYS.clear()
+        config.API_KEYS.update(orig_keys)
+        config.ACTIVE_PROVIDER = orig_provider
+        config.ACTIVE_MODEL = orig_model
         try:
             app.update_idletasks()
         except Exception:

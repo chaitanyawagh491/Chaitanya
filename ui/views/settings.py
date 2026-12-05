@@ -101,20 +101,33 @@ class PreferencesView(ctk.CTkFrame):
         row += 1
 
         # API Keys Fields
-        ctk.CTkLabel(
-            self._grid,
-            text="Gemini API Key:",
-            font=ctk.CTkFont(family="Segoe UI Variable", weight="bold", size=12),
-            text_color=_COLORS["text"]
-        ).grid(row=row, column=0, padx=15, pady=12, sticky="w")
-        self._ent_gemini_key = ctk.CTkEntry(
-            self._grid, font=ctk.CTkFont(family="Consolas"),
-            placeholder_text="Enter Gemini API Key",
-            fg_color=_COLORS["bg"], border_color=_COLORS["border"], height=32, corner_radius=8,
-            show="*"
+        self._gemini_toggle_buttons: dict[int, ctk.CTkButton] = {}
+        self._ent_gemini_key_1 = self._create_api_key_row(
+            row=row,
+            slot_num=1,
+            label_text="Gemini API Key 1 (Primary):",
+            placeholder="Enter Gemini API Key 1 (Primary)",
+            initial_value=config.get_api_key("gemini"),
         )
-        self._ent_gemini_key.insert(0, config.get_api_key("gemini"))
-        self._ent_gemini_key.grid(row=row, column=1, padx=15, pady=12, sticky="ew")
+        self._ent_gemini_key = self._ent_gemini_key_1
+        row += 1
+
+        self._ent_gemini_key_2 = self._create_api_key_row(
+            row=row,
+            slot_num=2,
+            label_text="Gemini API Key 2 (Backup 1):",
+            placeholder="Enter Gemini API Key 2 (Backup 1)",
+            initial_value=config.get_api_key("gemini_2"),
+        )
+        row += 1
+
+        self._ent_gemini_key_3 = self._create_api_key_row(
+            row=row,
+            slot_num=3,
+            label_text="Gemini API Key 3 (Backup 2):",
+            placeholder="Enter Gemini API Key 3 (Backup 2)",
+            initial_value=config.get_api_key("gemini_3"),
+        )
         row += 1
 
         ctk.CTkLabel(
@@ -303,6 +316,66 @@ class PreferencesView(ctk.CTkFrame):
         )
         btn_save.pack(pady=20, padx=30, fill="x")
 
+    def _create_api_key_row(
+        self,
+        row: int,
+        slot_num: int,
+        label_text: str,
+        placeholder: str,
+        initial_value: str,
+    ) -> ctk.CTkEntry:
+        """Create a masked API key row matching existing entry size/alignment with a show/hide toggle."""
+        label_frame = ctk.CTkFrame(self._grid, fg_color="transparent")
+        label_frame.grid(row=row, column=0, padx=15, pady=12, sticky="ew")
+
+        ctk.CTkLabel(
+            label_frame,
+            text=label_text,
+            font=ctk.CTkFont(family="Segoe UI Variable", weight="bold", size=12),
+            text_color=_COLORS["text"]
+        ).pack(side="left")
+
+        entry = ctk.CTkEntry(
+            self._grid,
+            font=ctk.CTkFont(family="Consolas"),
+            placeholder_text=placeholder,
+            fg_color=_COLORS["bg"],
+            border_color=_COLORS["border"],
+            height=32,
+            corner_radius=8,
+            show="*"
+        )
+        if initial_value:
+            entry.insert(0, initial_value)
+        entry.grid(row=row, column=1, padx=15, pady=12, sticky="ew")
+
+        toggle_btn = ctk.CTkButton(
+            label_frame,
+            text="Show",
+            height=24,
+            width=48,
+            fg_color="#1E1C2E",
+            hover_color=_COLORS["border"],
+            border_width=1,
+            border_color=_COLORS["border"],
+            text_color=_COLORS["accent"],
+            font=ctk.CTkFont(family="Segoe UI Variable", size=11, weight="bold"),
+            corner_radius=6,
+        )
+        toggle_btn.configure(
+            command=lambda e=entry, b=toggle_btn: self._toggle_key_visibility(e, b)
+        )
+        toggle_btn.pack(side="right")
+        self._gemini_toggle_buttons[slot_num] = toggle_btn
+        return entry
+
+    @staticmethod
+    def _toggle_key_visibility(entry: ctk.CTkEntry, button: ctk.CTkButton) -> None:
+        # Check button state rather than entry.cget("show"), since CTkEntry hides "*" while showing placeholder text.
+        should_reveal = button.cget("text") == "Show"
+        entry.configure(show="" if should_reveal else "*")
+        button.configure(text="Hide" if should_reveal else "Show")
+
     def _on_redefine_clicked(self) -> None:
         toplevel = self.winfo_toplevel()
         if not getattr(toplevel, "is_authenticated", False):
@@ -351,7 +424,9 @@ class PreferencesView(ctk.CTkFrame):
             config.ACTIVE_MODEL = self._ent_model.get().strip()
             
             # Save API keys
-            config.set_api_key("gemini", self._ent_gemini_key.get().strip())
+            config.set_api_key("gemini", self._ent_gemini_key_1.get().strip())
+            config.set_api_key("gemini_2", self._ent_gemini_key_2.get().strip())
+            config.set_api_key("gemini_3", self._ent_gemini_key_3.get().strip())
             config.set_api_key("openai", self._ent_openai_key.get().strip())
             config.set_api_key("openrouter", self._ent_openrouter_key.get().strip())
             

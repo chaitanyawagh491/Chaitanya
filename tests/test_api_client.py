@@ -430,3 +430,225 @@ def test_live_gemini_api_integration():
         assert res["duration_sec"] > 0.0
         assert len(res["response_text"]) > 0
         print(f"\n[LIVE TEST PASSED] Model: {res['model']}, Duration: {res['duration_sec']:.2f}s, Response: '{res['response_text']}'")
+
+
+# ---------------------------------------------------------
+# 14. Three-Key Gemini API Rotation & Error Classification
+# ---------------------------------------------------------
+def _make_gemini_config(key1="", key2="", key3="", provider="gemini"):
+    cfg = Config()
+    cfg.ACTIVE_PROVIDER = provider
+    cfg.ACTIVE_MODEL = "gemini-3.5-flash-lite"
+    cfg.FALLBACK_ENABLED = False
+    cfg.set_api_key("gemini", key1)
+    cfg.set_api_key("gemini_2", key2)
+    cfg.set_api_key("gemini_3", key3)
+    cfg.set_api_key("openai", "")
+    cfg.set_api_key("openrouter", "")
+    return cfg
+
+
+def _mock_http_response(status_code, json_payload=None, text="", headers=None):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.headers = headers or {}
+    resp.text = text
+    if json_payload is not None:
+        resp.json.return_value = json_payload
+    else:
+        resp.json.side_effect = ValueError("No JSON")
+    return resp
+
+
+def test_gemini_rotation_key1_succeeds_stops_immediately():
+    cfg = _make_gemini_config("key_one_secret", "key_two_secret", "key_three_secret")
+    client = ApiClient(cfg)
+    dummy_img = Image.new("RGB", (60, 60), color="white")
+
+    ok_resp = _mock_http_response(200, {"candidates": [{"content": {"parts": [{"text": "Answer 1"}]}}]})
+
+    with patch("requests.post", return_value=ok_resp) as mock_post:
+        res = client.query_with_details(dummy_img)
+        assert res.success is True
+        assert res.text == "Answer 1"
+        assert mock_post.call_count == 1
+        assert mock_post.call_args.kwargs["headers"]["x-goog-api-key"] == "key_one_secret"
+
+
+def test_gemini_rotation_key1_429_falls_back_to_key2():
+    cfg = _make_gemini_config("key_one_secret", "key_two_secret", "key_three_secret")
+    client = ApiClient(cfg)
+    dummy_img = Image.new("RGB", (60, 60), color="white")
+
+    rate_resp = _mock_http_response(
+        429,
+        {"error": {"code": 429, "message": "Rate limit exceeded."}},
+        headers={"Retry-After": "1"},
+    )
+    ok_resp = _mock_http_response(200, {"candidates": [{"content": {"parts": [{"text": "Answer 2"}]}}]})
+
+    with patch("requests.post", side_effect=[rate_resp, ok_resp]) as mock_post:
+        res = client.query_with_details(dummy_img)
+        assert res.success is True
+        assert res.text == "Answer 2"
+        assert mock_post.call_count == 2
+        assert mock_post.call_args_list[0].kwargs["headers"]["x-goog-api-key"] == "key_one_secret"
+        assert mock_post.call_args_list[1].kwargs["headers"]["x-goog-api-key"] == "key_two_secret"
+
+
+def test_gemini_rotation_key1_and_key2_fail_key3_succeeds():
+    cfg = _make_gemini_config("key_one_secret", "key_two_secret", "key_three_secret")
+    client = ApiClient(cfg)
+    dummy_img = Image.new("RGB", (60, 60), color="white")
+
+    resp_503 = _mock_http_response(503, {"error": {"code": 503, "message": "Service overloaded"}})
+    ok_resp = _mock_http_response(200, {"candidates": [{"content": {"parts": [{"text": "Answer 3"}]}}]})
+
+    with patch("requests.post", side_effect=[resp_503, requests.exceptions.Timeout("Timed out"), ok_resp]) as mock_post:
+        res = client.query_with_details(dummy_img)
+        assert res.success is True
+        assert res.text == "Answer 3"
+        assert mock_post.call_count == 3
+        assert mock_post.call_args_list[0].kwargs["headers"]["x-goog-api-key"] == "key_one_secret"
+        assert mock_post.call_args_list[1].kwargs["headers"]["x-goog-api-key"] == "key_two_secret"
+        assert mock_post.call_args_list[2].kwargs["headers"]["x-goog-api-key"] == "key_three_secret"
+
+
+def test_gemini_rotation_all_three_keys_fail_returns_safe_error():
+    cfg = _make_gemini_config("AIzaSecretOne111", "AIzaSecretTwo222", "AIzaSecretThree333")
+    client = ApiClient(cfg)
+    dummy_img = Image.new("RGB", (60, 60), color="white")
+
+    resp_401 = _mock_http_response(401, {"error": {"code": 401, "message": "Unauthorized"}})
+    resp_429 = _mock_http_response(429, {"error": {"code": 429, "message": "Quota exceeded"}})
+
+    with patch(
+        "requests.post",
+        side_effect=[resp_401, resp_429, requests.exceptions.ConnectionError("DNS error")],
+    ) as mock_post:
+        res = client.query_with_details(dummy_img)
+        assert res.success is False
+        assert res.error_code == "NETWORK_ERROR"
+        assert "All 3 configured Gemini API keys failed" in res.error_message
+        assert "AIzaSecretOne111" not in res.error_message
+        assert "AIzaSecretTwo222" not in res.error_message
+        assert "AIzaSecretThree333" not in res.error_message
+        assert mock_post.call_count == 3
+
+
+def test_gemini_rotation_only_key1_configured():
+    cfg = _make_gemini_config("only_key_one", "", "")
+    client = ApiClient(cfg)
+    dummy_img = Image.new("RGB", (60, 60), color="white")
+
+    ok_resp = _mock_http_response(200, {"candidates": [{"content": {"parts": [{"text": "Single key ok"}]}}]})
+
+    with patch("requests.post", return_value=ok_resp) as mock_post:
+        res = client.query_with_details(dummy_img)
+        assert res.success is True
+        assert res.text == "Single key ok"
+        assert mock_post.call_count == 1
+        assert mock_post.call_args.kwargs["headers"]["x-goog-api-key"] == "only_key_one"
+
+
+def test_gemini_rotation_two_keys_configured():
+    cfg = _make_gemini_config("key_one", "key_two", "")
+    client = ApiClient(cfg)
+    dummy_img = Image.new("RGB", (60, 60), color="white")
+
+    resp_403 = _mock_http_response(403, {"error": {"code": 403, "message": "Forbidden"}})
+    ok_resp = _mock_http_response(200, {"candidates": [{"content": {"parts": [{"text": "Two keys ok"}]}}]})
+
+    with patch("requests.post", side_effect=[resp_403, ok_resp]) as mock_post:
+        res = client.query_with_details(dummy_img)
+        assert res.success is True
+        assert res.text == "Two keys ok"
+        assert mock_post.call_count == 2
+        assert mock_post.call_args_list[0].kwargs["headers"]["x-goog-api-key"] == "key_one"
+        assert mock_post.call_args_list[1].kwargs["headers"]["x-goog-api-key"] == "key_two"
+
+
+def test_gemini_rotation_no_keys_configured():
+    cfg = _make_gemini_config("", "", "")
+    client = ApiClient(cfg)
+    dummy_img = Image.new("RGB", (60, 60), color="white")
+
+    res = client.query_with_details(dummy_img)
+    assert res.success is False
+    assert res.error_code == "MISSING_KEY"
+    assert "missing" in res.error_message.lower()
+
+
+def test_gemini_rotation_stops_on_non_retryable_400_invalid_request():
+    cfg = _make_gemini_config("key_one", "key_two", "key_three")
+    client = ApiClient(cfg)
+    dummy_img = Image.new("RGB", (60, 60), color="white")
+
+    bad_req = _mock_http_response(
+        400,
+        {"error": {"code": 400, "message": "Invalid JSON payload received. Unknown field."}},
+    )
+
+    with patch("requests.post", return_value=bad_req) as mock_post:
+        res = client.query_with_details(dummy_img)
+        assert res.success is False
+        assert res.error_code == "INVALID_REQUEST"
+        assert mock_post.call_count == 1
+
+
+def test_gemini_rotation_stops_on_empty_response():
+    cfg = _make_gemini_config("key_one", "key_two", "key_three")
+    client = ApiClient(cfg)
+    dummy_img = Image.new("RGB", (60, 60), color="white")
+
+    empty_resp = _mock_http_response(200, {"candidates": []})
+
+    with patch("requests.post", return_value=empty_resp) as mock_post:
+        res = client.query_with_details(dummy_img)
+        assert res.success is False
+        assert res.error_code == "EMPTY_RESPONSE"
+        assert mock_post.call_count == 1
+
+
+def test_gemini_rotation_auth_401_and_403_rotate_without_exposing_keys():
+    cfg = _make_gemini_config("secret_key_1", "secret_key_2", "secret_key_3")
+    client = ApiClient(cfg)
+    dummy_img = Image.new("RGB", (60, 60), color="white")
+
+    resp_401 = _mock_http_response(401, {"error": {"code": 401, "message": "Invalid credentials"}})
+    resp_403 = _mock_http_response(403, {"error": {"code": 403, "message": "Forbidden"}})
+    ok_resp = _mock_http_response(200, {"candidates": [{"content": {"parts": [{"text": "Key 3 ok"}]}}]})
+
+    with patch("requests.post", side_effect=[resp_401, resp_403, ok_resp]) as mock_post:
+        res = client.query_with_details(dummy_img)
+        assert res.success is True
+        assert res.text == "Key 3 ok"
+        assert mock_post.call_count == 3
+
+
+def test_openai_and_openrouter_do_not_use_gemini_rotation():
+    dummy_img = Image.new("RGB", (60, 60), color="white")
+    err_429 = _mock_http_response(429, {"error": {"message": "Rate limit"}})
+
+    for prov, model, key_val in [
+        ("openai", "gpt-4o", "sk-openai-single"),
+        ("openrouter", "google/gemini-2.5-flash", "sk-or-single"),
+    ]:
+        cfg = _make_gemini_config("g1", "g2", "g3", provider=prov)
+        cfg.ACTIVE_MODEL = model
+        cfg.set_api_key(prov, key_val)
+        client = ApiClient(cfg)
+
+        with patch("requests.post", return_value=err_429) as mock_post:
+            res = client.query_with_details(dummy_img)
+            assert res.success is False
+            assert res.provider == prov
+            assert mock_post.call_count == 1
+            assert mock_post.call_args.kwargs["headers"]["Authorization"] == f"Bearer {key_val}"
+
+        ok_resp = _mock_http_response(200, {"choices": [{"message": {"content": f"{prov} ok"}}]})
+        with patch("requests.post", return_value=ok_resp) as mock_post:
+            res = client.query_with_details(dummy_img)
+            assert res.success is True
+            assert res.text == f"{prov} ok"
+            assert mock_post.call_count == 1

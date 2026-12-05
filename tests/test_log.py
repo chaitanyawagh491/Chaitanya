@@ -6,23 +6,37 @@ from config import config
 
 def test_sensitive_info_formatter_redacts_api_keys():
     test_key = "AIzaSySecretApiKeyForTesting123"
-    config.set_api_key("gemini", test_key)
-    
-    formatter = SensitiveInfoFormatter("%(message)s")
-    record = logging.LogRecord(
-        name="test",
-        level=logging.INFO,
-        pathname="test.py",
-        lineno=10,
-        msg=f"Sending request with key {test_key} to endpoint",
-        args=(),
-        exc_info=None
-    )
-    
-    formatted = formatter.format(record)
-    assert test_key not in formatted
-    assert "[REDACTED_API_KEY]" in formatted
-    assert "Sending request with key [REDACTED_API_KEY] to endpoint" in formatted
+    test_key_2 = "AIzaSySecretApiKeyTwoForTesting456"
+    test_key_3 = "AIzaSySecretApiKeyThreeForTesting789"
+    orig_keys = dict(config.API_KEYS)
+    try:
+        config.set_api_key("gemini", test_key)
+        config.set_api_key("gemini_2", test_key_2)
+        config.set_api_key("gemini_3", test_key_3)
+
+        formatter = SensitiveInfoFormatter("%(message)s")
+        record = logging.LogRecord(
+            name="test",
+            level=logging.INFO,
+            pathname="test.py",
+            lineno=10,
+            msg=f"Sending request with keys {test_key}, {test_key_2}, {test_key_3} to endpoint",
+            args=(),
+            exc_info=None
+        )
+
+        formatted = formatter.format(record)
+        assert test_key not in formatted
+        assert test_key_2 not in formatted
+        assert test_key_3 not in formatted
+        assert "[REDACTED_API_KEY]" in formatted
+        assert (
+            "Sending request with keys [REDACTED_API_KEY], [REDACTED_API_KEY], [REDACTED_API_KEY] to endpoint"
+            == formatted
+        )
+    finally:
+        config.API_KEYS.clear()
+        config.API_KEYS.update(orig_keys)
 
 def test_crash_report_generation(tmp_path):
     report_file = tmp_path / "crash_test.log"

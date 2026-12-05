@@ -23,6 +23,8 @@ class Config:
     # Provider keys
     API_KEYS: dict = field(default_factory=lambda: {
         "gemini": os.getenv("GEMINI_API_KEY", ""),
+        "gemini_2": os.getenv("GEMINI_API_KEY_2", ""),
+        "gemini_3": os.getenv("GEMINI_API_KEY_3", ""),
         "openrouter": os.getenv("OPENROUTER_API_KEY", ""),
         "openai": os.getenv("OPENAI_API_KEY", "")
     })
@@ -119,7 +121,8 @@ class Config:
             if "API_KEYS" in saved_data and isinstance(saved_data["API_KEYS"], dict):
                 for k, v in saved_data["API_KEYS"].items():
                     if isinstance(v, str):
-                        self.API_KEYS[k.lower()] = self._decrypt_credential(v)
+                        norm_k = self._normalize_key_name(k)
+                        self.API_KEYS[norm_k] = self._decrypt_credential(v)
             
             # Smoothly migrate obsolete/exhausted Gemini models to supported flash-lite model
             if self.ACTIVE_PROVIDER == "gemini" and self.ACTIVE_MODEL in [
@@ -139,7 +142,8 @@ class Config:
             self.LOG_DIR.mkdir(parents=True, exist_ok=True)
             encrypted_keys = {}
             for k, v in self.API_KEYS.items():
-                encrypted_keys[k.lower()] = self._encrypt_credential(v)
+                norm_k = self._normalize_key_name(k)
+                encrypted_keys[norm_k] = self._encrypt_credential(v)
             serializable = {
                 "TRIPLE_TAP_WINDOW": self.TRIPLE_TAP_WINDOW,
                 "CROP_BOX": self.CROP_BOX,
@@ -159,17 +163,46 @@ class Config:
         except Exception as e:
             logger.error(f"Failed to save settings.json: {e}")
 
+    @staticmethod
+    def _normalize_key_name(provider: str) -> str:
+        name = (provider or "").strip().lower()
+        aliases = {
+            "gemini_1": "gemini",
+            "gemini1": "gemini",
+            "gemini2": "gemini_2",
+            "gemini3": "gemini_3",
+        }
+        return aliases.get(name, name)
+
     def get_api_key(self, provider: str) -> str:
-        return self.API_KEYS.get(provider.lower(), "")
+        return self.API_KEYS.get(self._normalize_key_name(provider), "")
 
     def set_api_key(self, provider: str, key: str) -> None:
-        self.API_KEYS[provider.lower()] = key
+        self.API_KEYS[self._normalize_key_name(provider)] = key
+
+    def get_gemini_key_slots(self, include_empty: bool = False) -> list[tuple[int, str]]:
+        """Return configured Gemini API keys in strict priority order (1, 2, 3)."""
+        slot_names = ((1, "gemini"), (2, "gemini_2"), (3, "gemini_3"))
+        slots: list[tuple[int, str]] = []
+        for slot_num, key_name in slot_names:
+            val = (self.get_api_key(key_name) or "").strip()
+            if val or include_empty:
+                slots.append((slot_num, val))
+        return slots
+
+    def get_gemini_api_keys(self, include_empty: bool = False) -> list[str]:
+        """Return configured Gemini API key strings in priority order."""
+        return [val for _, val in self.get_gemini_key_slots(include_empty=include_empty)]
 
     def has_primary_key(self) -> bool:
+        if self.ACTIVE_PROVIDER.lower() == "gemini":
+            return bool(self.get_gemini_api_keys())
         return bool(self.get_api_key(self.ACTIVE_PROVIDER))
 
     def has_fallback_key(self) -> bool:
         if self.FALLBACK_ENABLED:
+            if self.FALLBACK_PROVIDER.lower() == "gemini":
+                return bool(self.get_gemini_api_keys())
             return bool(self.get_api_key(self.FALLBACK_PROVIDER))
         return False
 
