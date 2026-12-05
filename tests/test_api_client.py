@@ -626,6 +626,185 @@ def test_gemini_rotation_auth_401_and_403_rotate_without_exposing_keys():
         assert mock_post.call_count == 3
 
 
+# ---------------------------------------------------------
+# 15. Diagnostics Gemini 3-Key Health Monitor & Active Key Tracking
+# ---------------------------------------------------------
+def test_active_gemini_key_tracking_across_instances_and_diagnostic_isolation():
+    from config import config as global_cfg
+    orig_keys = dict(global_cfg.API_KEYS)
+    orig_provider = global_cfg.ACTIVE_PROVIDER
+    orig_model = global_cfg.ACTIVE_MODEL
+    orig_fallback = global_cfg.FALLBACK_ENABLED
+
+    ApiClient.reset_last_active_gemini_key()
+    try:
+        global_cfg.ACTIVE_PROVIDER = "gemini"
+        global_cfg.ACTIVE_MODEL = "gemini-3.5-flash-lite"
+        global_cfg.FALLBACK_ENABLED = False
+        global_cfg.set_api_key("gemini", "real_key_1")
+        global_cfg.set_api_key("gemini_2", "real_key_2")
+        global_cfg.set_api_key("gemini_3", "real_key_3")
+
+        client_a = ApiClient(global_cfg)
+        client_b = ApiClient(global_cfg)
+        dummy_img = Image.new("RGB", (60, 60), color="white")
+
+        # Real request fails Key 1 (429) and succeeds on Key 2 -> active key becomes Key 2 across all instances
+        resp_429 = _mock_http_response(429, {"error": {"code": 429, "message": "Rate limit"}})
+        resp_200 = _mock_http_response(200, {"candidates": [{"content": {"parts": [{"text": "Real answer"}]}}]})
+        with patch("requests.post", side_effect=[resp_429, resp_200]):
+            res = client_a.query_with_details(dummy_img)
+            assert res.success is True
+            assert res.key_slot == 2
+            assert res.status_code == 200
+
+        active_from_b = client_b.get_last_active_gemini_key()
+        assert active_from_b["key_slot"] == 2
+        assert "API KEY 2" in active_from_b["label"]
+        ts_before = active_from_b["timestamp"]
+
+        # Diagnostic test_ai_request uses track_active_key=False -> must NOT change tracker even if Key 1 succeeds
+        svc = DiagnosticsService()
+        diag_ok = _mock_http_response(200, {"candidates": [{"content": {"parts": [{"text": "2"}]}}]})
+        with patch("requests.post", return_value=diag_ok):
+            with patch("engine.overlay.OverlayController.display_response", return_value=True):
+                diag_res = svc.test_ai_request()
+                assert diag_res["status"] == "API request succeeded"
+
+        assert ApiClient.get_last_active_gemini_key()["key_slot"] == 2
+        assert ApiClient.get_last_active_gemini_key()["timestamp"] == ts_before
+
+        # Individual and all-key health checks must NOT overwrite the real active key tracker
+        with patch("requests.post", return_value=diag_ok):
+            key1_health = svc.test_gemini_key(1)
+            assert key1_health["status"] == "WORKING"
+        assert ApiClient.get_last_active_gemini_key()["key_slot"] == 2
+    finally:
+        ApiClient.reset_last_active_gemini_key()
+        global_cfg.API_KEYS.clear()
+        global_cfg.API_KEYS.update(orig_keys)
+        global_cfg.ACTIVE_PROVIDER = orig_provider
+        global_cfg.ACTIVE_MODEL = orig_model
+        global_cfg.FALLBACK_ENABLED = orig_fallback
+
+
+def test_diagnostics_individual_gemini_key_health_statuses():
+    from config import config as global_cfg
+    orig_keys = dict(global_cfg.API_KEYS)
+    orig_provider = global_cfg.ACTIVE_PROVIDER
+    orig_model = global_cfg.ACTIVE_MODEL
+
+    try:
+        global_cfg.ACTIVE_PROVIDER = "gemini"
+        global_cfg.ACTIVE_MODEL = "gemini-3.5-flash-lite"
+        global_cfg.set_api_key("gemini", "AIzaHealthSecretOne111")
+        global_cfg.set_api_key("gemini_2", "AIzaHealthSecretTwo222")
+        global_cfg.set_api_key("gemini_3", "")
+
+        svc = DiagnosticsService()
+
+        # 1. Key 1 working
+        ok_resp = _mock_http_response(200, {"candidates": [{"content": {"parts": [{"text": "2"}]}}]})
+        with patch("requests.post", return_value=ok_resp) as mock_post:
+            res1 = svc.test_gemini_key(1)
+            assert res1["status"] == "WORKING"
+            assert res1["status_code"] == 200
+            assert res1["response_time_ms"] is not None
+            assert mock_post.call_count == 1
+
+        # 2. Key 2 rate limited (verifies single_attempt=True -> exactly 1 call, no retry/sleep)
+        rate_resp = _mock_http_response(
+            429,
+            {"error": {"code": 429, "message": "Rate limit reached for AIzaHealthSecretTwo222"}},
+            headers={"Retry-After": "1"},
+        )
+        with patch("requests.post", return_value=rate_resp) as mock_post:
+            res2 = svc.test_gemini_key(2)
+            assert res2["status"] == "RATE LIMITED"
+            assert res2["status_code"] == 429
+            assert res2["error_category"] == "RATE_LIMIT"
+            assert "AIzaHealthSecretTwo222" not in res2["error_message"]
+            assert mock_post.call_count == 1
+
+        # 3. Key 3 not configured -> no HTTP call
+        with patch("requests.post") as mock_post:
+            res3 = svc.test_gemini_key(3)
+            assert res3["status"] == "NOT CONFIGURED"
+            assert res3["configured"] is False
+            assert mock_post.call_count == 0
+
+        # 4. Invalid key (401)
+        auth_resp = _mock_http_response(401, {"error": {"code": 401, "message": "Unauthorized"}})
+        with patch("requests.post", return_value=auth_resp):
+            res_auth = svc.test_gemini_key(1)
+            assert res_auth["status"] == "INVALID KEY"
+            assert res_auth["status_code"] == 401
+            assert res_auth["error_category"] == "AUTH_FAILED"
+
+        # 5. Server error (503) must NOT be misclassified as INVALID KEY
+        srv_resp = _mock_http_response(503, {"error": {"code": 503, "message": "Service overloaded"}})
+        with patch("requests.post", return_value=srv_resp) as mock_post:
+            res_srv = svc.test_gemini_key(1)
+            assert res_srv["status"] == "SERVER ERROR"
+            assert res_srv["status_code"] == 503
+            assert mock_post.call_count == 1
+
+        # 6. Timeout and Connection Error
+        with patch("requests.post", side_effect=requests.exceptions.Timeout("Timed out")) as mock_post:
+            res_to = svc.test_gemini_key(1)
+            assert res_to["status"] == "TIMEOUT"
+            assert res_to["error_category"] == "TIMEOUT"
+            assert mock_post.call_count == 1
+
+        with patch("requests.post", side_effect=requests.exceptions.ConnectionError("Network down")):
+            res_conn = svc.test_gemini_key(1)
+            assert res_conn["status"] == "CONNECTION ERROR"
+            assert res_conn["error_category"] == "NETWORK_ERROR"
+    finally:
+        global_cfg.API_KEYS.clear()
+        global_cfg.API_KEYS.update(orig_keys)
+        global_cfg.ACTIVE_PROVIDER = orig_provider
+        global_cfg.ACTIVE_MODEL = orig_model
+
+
+def test_diagnostics_test_all_gemini_keys_summary():
+    from config import config as global_cfg
+    orig_keys = dict(global_cfg.API_KEYS)
+    orig_provider = global_cfg.ACTIVE_PROVIDER
+
+    try:
+        global_cfg.ACTIVE_PROVIDER = "gemini"
+        global_cfg.set_api_key("gemini", "key_1_ok")
+        global_cfg.set_api_key("gemini_2", "key_2_rate")
+        global_cfg.set_api_key("gemini_3", "key_3_bad")
+
+        ok_resp = _mock_http_response(200, {"candidates": [{"content": {"parts": [{"text": "2"}]}}]})
+        rate_resp = _mock_http_response(429, {"error": {"code": 429, "message": "Rate limit"}})
+        bad_resp = _mock_http_response(403, {"error": {"code": 403, "message": "Permission denied"}})
+
+        svc = DiagnosticsService()
+        progress_slots = []
+        with patch("requests.post", side_effect=[ok_resp, rate_resp, bad_resp]) as mock_post:
+            bundle = svc.test_all_gemini_keys(progress_callback=lambda s, r: progress_slots.append(s))
+            assert mock_post.call_count == 3
+
+        assert progress_slots == [1, 2, 3]
+        assert len(bundle["keys"]) == 3
+        assert bundle["keys"][0]["status"] == "WORKING"
+        assert bundle["keys"][1]["status"] == "RATE LIMITED"
+        assert bundle["keys"][2]["status"] == "INVALID KEY"
+        summary = bundle["summary"]
+        assert summary["total_configured"] == 3
+        assert summary["working"] == 1
+        assert summary["rate_limited"] == 1
+        assert summary["invalid"] == 1
+        assert summary["unavailable"] == 0
+    finally:
+        global_cfg.API_KEYS.clear()
+        global_cfg.API_KEYS.update(orig_keys)
+        global_cfg.ACTIVE_PROVIDER = orig_provider
+
+
 def test_openai_and_openrouter_do_not_use_gemini_rotation():
     dummy_img = Image.new("RGB", (60, 60), color="white")
     err_429 = _mock_http_response(429, {"error": {"message": "Rate limit"}})

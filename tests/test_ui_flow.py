@@ -98,6 +98,19 @@ def test_activation_window_lifecycle_and_navigation(tmp_path):
             app._navigate_to(tab)
             assert app._current_tab == tab
 
+        # Verify DiagnosticsView AI Pipeline Gemini 3-key health monitor widgets exist
+        from ui.views.diag import DiagnosticsView
+        diag_view = app._views["diag"]
+        assert isinstance(diag_view, DiagnosticsView)
+        assert set(diag_view._key_cards.keys()) == {1, 2, 3}
+        assert diag_view._btn_test_all_keys.winfo_exists()
+        assert diag_view._lbl_active_key.winfo_exists()
+        assert diag_view._lbl_health_summary.winfo_exists()
+        for slot in (1, 2, 3):
+            assert diag_view._key_cards[slot]["btn"].winfo_exists()
+            assert diag_view._key_cards[slot]["status"].winfo_exists()
+            assert diag_view._key_cards[slot]["meta"].winfo_exists()
+
         # Verify PreferencesView has three separate masked Gemini API key fields + OpenAI/OpenRouter
         from ui.views.settings import PreferencesView
         pref_view = app._views["pref"]

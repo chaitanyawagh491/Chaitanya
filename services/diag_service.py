@@ -255,7 +255,7 @@ class DiagnosticsService:
             client = ApiClient(config)
 
             t0 = time.time()
-            result = client.query_with_details(test_img)
+            result = client.query_with_details(test_img, track_active_key=False)
             duration_sec = time.time() - t0
 
             if result.success and result.text:
@@ -350,6 +350,232 @@ class DiagnosticsService:
                 module="ApiClient", function="test_ai_request"
             ))
             self._report_progress(phase, "fail", res["status"])
+
+    _GEMINI_KEY_SLOTS = (
+        (1, "gemini", "API KEY 1"),
+        (2, "gemini_2", "API KEY 2"),
+        (3, "gemini_3", "API KEY 3"),
+    )
+
+    @staticmethod
+    def _sanitize_error_text(text: str, raw_key: str = "") -> str:
+        sanitized = scrub_sensitive_info(text or "")
+        if raw_key:
+            sanitized = sanitized.replace(raw_key, "[REDACTED_KEY]")
+        return sanitized.strip()
+
+    @staticmethod
+    def _classify_gemini_health(result) -> str:
+        if result.success and result.text:
+            return "WORKING"
+        code = getattr(result, "error_code", "") or ""
+        status_code = getattr(result, "status_code", None)
+        if code in ("RATE_LIMIT", "QUOTA_EXHAUSTED") or status_code == 429:
+            return "RATE LIMITED"
+        if code == "AUTH_FAILED" or status_code in (401, 403):
+            return "INVALID KEY"
+        if code == "NETWORK_ERROR":
+            return "CONNECTION ERROR"
+        if code == "TIMEOUT":
+            return "TIMEOUT"
+        if code == "MISSING_KEY":
+            return "NOT CONFIGURED"
+        if code == "SERVER_ERROR" or (status_code is not None and 500 <= status_code < 600):
+            return "SERVER ERROR"
+        if code == "MODEL_NOT_FOUND" or status_code == 404:
+            return "MODEL UNAVAILABLE"
+        if code == "INVALID_REQUEST" or status_code == 400:
+            return "INVALID REQUEST"
+        return "ERROR"
+
+    @staticmethod
+    def _create_minimal_probe_image():
+        from PIL import Image, ImageDraw
+        img = Image.new("RGB", (80, 36), color=(255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        draw.text((8, 10), "1+1?", fill=(0, 0, 0))
+        return img
+
+    def get_initial_gemini_key_states(self) -> List[Dict[str, Any]]:
+        """Return non-destructive initial status entries for all three Gemini key slots."""
+        states: List[Dict[str, Any]] = []
+        for slot_num, key_name, title in self._GEMINI_KEY_SLOTS:
+            val = (config.get_api_key(key_name) or "").strip()
+            configured = bool(val)
+            states.append({
+                "slot": slot_num,
+                "title": title,
+                "key_label": f"Key {slot_num}",
+                "configured": configured,
+                "status": "NOT TESTED" if configured else "NOT CONFIGURED",
+                "response_time_ms": None,
+                "tested_at": "",
+                "error_category": "" if configured else "MISSING_KEY",
+                "status_code": None,
+                "error_message": "" if configured else "API key is not configured.",
+                "model": "",
+            })
+        return states
+
+    @staticmethod
+    def get_active_gemini_key_status() -> Dict[str, Any]:
+        """Read the most recent real-request Gemini key from ApiClient's shared tracker."""
+        from network.api_client import ApiClient
+        return ApiClient.get_last_active_gemini_key()
+
+    @staticmethod
+    def summarize_gemini_key_states(states: List[Dict[str, Any]]) -> Dict[str, int]:
+        """Summarize health counts across the three Gemini key slots."""
+        total_configured = 0
+        working = 0
+        rate_limited = 0
+        invalid = 0
+        unavailable = 0
+        not_tested = 0
+        not_configured = 0
+
+        for item in states:
+            status = item.get("status", "NOT TESTED")
+            if not item.get("configured", False) or status == "NOT CONFIGURED":
+                not_configured += 1
+                continue
+            total_configured += 1
+            if status == "WORKING":
+                working += 1
+            elif status == "RATE LIMITED":
+                rate_limited += 1
+            elif status == "INVALID KEY":
+                invalid += 1
+            elif status == "NOT TESTED":
+                not_tested += 1
+            else:
+                unavailable += 1
+
+        return {
+            "total_configured": total_configured,
+            "working": working,
+            "rate_limited": rate_limited,
+            "invalid": invalid,
+            "unavailable": unavailable,
+            "not_tested": not_tested,
+            "not_configured": not_configured,
+        }
+
+    def test_gemini_key(self, slot_num: int) -> Dict[str, Any]:
+        """
+        Independently probe a single Gemini API key (1, 2, or 3) using the existing
+        GeminiVisionProvider in single_attempt mode without changing config, rotation,
+        or the active production key tracker.
+        """
+        slot_info = next((item for item in self._GEMINI_KEY_SLOTS if item[0] == slot_num), None)
+        if slot_info is None:
+            raise ValueError(f"Invalid Gemini key slot: {slot_num}")
+
+        _, key_name, title = slot_info
+        api_key = (config.get_api_key(key_name) or "").strip()
+        tested_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        key_label = f"Key {slot_num}"
+
+        if not api_key:
+            return {
+                "slot": slot_num,
+                "title": title,
+                "key_label": key_label,
+                "configured": False,
+                "status": "NOT CONFIGURED",
+                "response_time_ms": None,
+                "tested_at": tested_at,
+                "error_category": "MISSING_KEY",
+                "status_code": None,
+                "error_message": "API key is not configured.",
+                "model": "",
+            }
+
+        model = (
+            config.ACTIVE_MODEL
+            if config.ACTIVE_PROVIDER.lower() == "gemini" and config.ACTIVE_MODEL
+            else "gemini-3.5-flash-lite"
+        )
+        timeout = min(int(config.API_TIMEOUT or 20), 15) if (config.API_TIMEOUT or 20) > 0 else 15
+
+        try:
+            from network.api_client import ApiClient, GeminiVisionProvider
+
+            probe_img = self._create_minimal_probe_image()
+            client = ApiClient(config)
+            provider = client.providers["gemini"]
+            t0 = time.perf_counter()
+            if isinstance(provider, GeminiVisionProvider):
+                provider._local.single_attempt = True
+            try:
+                res = provider.analyze_image_with_details(probe_img, api_key, model, timeout=timeout)
+            finally:
+                if isinstance(provider, GeminiVisionProvider):
+                    provider._local.single_attempt = False
+
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            if elapsed_ms <= 0 and res.duration_sec > 0:
+                elapsed_ms = int(round(res.duration_sec * 1000))
+
+            health_status = self._classify_gemini_health(res)
+            err_msg = ""
+            if health_status != "WORKING":
+                err_msg = self._sanitize_error_text(
+                    res.error_message or "API health check failed.",
+                    raw_key=api_key,
+                )
+
+            logger.info(
+                f"Gemini {key_label} health check finished: status={health_status}, "
+                f"time={elapsed_ms}ms, http={res.status_code}, code={res.error_code}"
+            )
+            return {
+                "slot": slot_num,
+                "title": title,
+                "key_label": key_label,
+                "configured": True,
+                "status": health_status,
+                "response_time_ms": elapsed_ms,
+                "tested_at": tested_at,
+                "error_category": "" if health_status == "WORKING" else (res.error_code or "FAILED"),
+                "status_code": res.status_code,
+                "error_message": err_msg,
+                "model": res.model or model,
+            }
+        except Exception as e:
+            safe_err = self._sanitize_error_text(str(e), raw_key=api_key)
+            logger.error(f"Gemini {key_label} health check exception: {safe_err}")
+            return {
+                "slot": slot_num,
+                "title": title,
+                "key_label": key_label,
+                "configured": True,
+                "status": "ERROR",
+                "response_time_ms": None,
+                "tested_at": tested_at,
+                "error_category": "EXCEPTION",
+                "status_code": None,
+                "error_message": safe_err or "Unexpected health check error.",
+                "model": model,
+            }
+
+    def test_all_gemini_keys(self, progress_callback=None) -> Dict[str, Any]:
+        """Sequentially health-check Gemini API Key 1, Key 2, and Key 3 and return summary."""
+        results: List[Dict[str, Any]] = []
+        for slot_num, _, _ in self._GEMINI_KEY_SLOTS:
+            res = self.test_gemini_key(slot_num)
+            results.append(res)
+            if progress_callback:
+                try:
+                    progress_callback(slot_num, res)
+                except Exception:
+                    pass
+
+        return {
+            "keys": results,
+            "summary": self.summarize_gemini_key_states(results),
+            "active_key": self.get_active_gemini_key_status(),
+        }
 
 
     def _phase_overlay(self, report: DiagnosticReport) -> None:

@@ -28,6 +28,8 @@ class AnalysisResult:
     model: str = ""
     duration_sec: float = 0.0
     retry_after: Optional[int] = None
+    status_code: Optional[int] = None
+    key_slot: Optional[int] = None
 
 def classify_api_error(
     provider: str,
@@ -226,7 +228,7 @@ class GeminiVisionProvider(VisionProvider):
                         data = response.json()
                     except Exception:
                         msg, code, ra = classify_api_error("gemini", 200, raw_text="Invalid JSON", response_headers=response.headers)
-                        return AnalysisResult(success=False, error_message=msg, error_code=code, provider="gemini", model=clean_model, duration_sec=duration)
+                        return AnalysisResult(success=False, error_message=msg, error_code=code, provider="gemini", model=clean_model, duration_sec=duration, status_code=response.status_code)
 
                     if "candidates" in data and data["candidates"]:
                         candidate = data["candidates"][0]
@@ -237,7 +239,8 @@ class GeminiVisionProvider(VisionProvider):
                                 error_code="SAFETY_BLOCK",
                                 provider="gemini",
                                 model=clean_model,
-                                duration_sec=duration
+                                duration_sec=duration,
+                                status_code=response.status_code
                             )
                         content = candidate.get("content", {})
                         if "parts" in content and content["parts"]:
@@ -249,11 +252,12 @@ class GeminiVisionProvider(VisionProvider):
                                     error_code="SUCCESS",
                                     provider="gemini",
                                     model=clean_model,
-                                    duration_sec=duration
+                                    duration_sec=duration,
+                                    status_code=response.status_code
                                 )
 
                     msg, code, ra = classify_api_error("gemini", 200, error_data=data, response_headers=response.headers)
-                    return AnalysisResult(success=False, error_message=msg, error_code=code, provider="gemini", model=clean_model, duration_sec=duration)
+                    return AnalysisResult(success=False, error_message=msg, error_code=code, provider="gemini", model=clean_model, duration_sec=duration, status_code=response.status_code)
 
                 err_json = {}
                 try:
@@ -279,7 +283,8 @@ class GeminiVisionProvider(VisionProvider):
                         provider="gemini",
                         model=clean_model,
                         duration_sec=duration,
-                        retry_after=ra
+                        retry_after=ra,
+                        status_code=response.status_code
                     )
 
                 # Transient rate limits or temporary server errors (5xx)
@@ -294,7 +299,8 @@ class GeminiVisionProvider(VisionProvider):
                             provider="gemini",
                             model=clean_model,
                             duration_sec=duration,
-                            retry_after=ra
+                            retry_after=ra,
+                            status_code=response.status_code
                         )
                     delay = float(ra) if (ra is not None and 0 < ra <= 3.0) else min(0.75 * (2 ** attempt), 3.0)
                     logger.warning(f"Gemini transient error ({code}, HTTP {response.status_code}); retrying in {delay:.2f}s (attempt {attempt + 1}/{max_attempts})...")
@@ -309,7 +315,8 @@ class GeminiVisionProvider(VisionProvider):
                     provider="gemini",
                     model=clean_model,
                     duration_sec=duration,
-                    retry_after=ra
+                    retry_after=ra,
+                    status_code=response.status_code
                 )
 
             except Exception as e:
@@ -485,6 +492,15 @@ _GEMINI_ROTATABLE_ERROR_CODES = frozenset({
 })
 
 
+_ACTIVE_KEY_LOCK = threading.Lock()
+_LAST_ACTIVE_GEMINI_KEY: dict = {
+    "key_slot": None,
+    "label": "None yet",
+    "model": "",
+    "timestamp": "",
+}
+
+
 class ApiClient:
     def __init__(self, config: Config):
         self.config = config
@@ -493,6 +509,34 @@ class ApiClient:
             "openai": OpenAiVisionProvider(),
             "openrouter": OpenRouterVisionProvider()
         }
+
+    @staticmethod
+    def get_last_active_gemini_key() -> dict:
+        """Return metadata for the Gemini key slot that succeeded on the most recent real request."""
+        with _ACTIVE_KEY_LOCK:
+            return dict(_LAST_ACTIVE_GEMINI_KEY)
+
+    @staticmethod
+    def reset_last_active_gemini_key() -> None:
+        """Reset shared active Gemini key tracker metadata."""
+        with _ACTIVE_KEY_LOCK:
+            _LAST_ACTIVE_GEMINI_KEY.update({
+                "key_slot": None,
+                "label": "None yet",
+                "model": "",
+                "timestamp": "",
+            })
+
+    @staticmethod
+    def _record_active_gemini_key(slot_num: int, model: str) -> None:
+        role = "Primary" if slot_num == 1 else f"Backup {slot_num - 1}"
+        with _ACTIVE_KEY_LOCK:
+            _LAST_ACTIVE_GEMINI_KEY.update({
+                "key_slot": slot_num,
+                "label": f"API KEY {slot_num} ({role})",
+                "model": model or "",
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            })
 
     def _call_provider_safe(self, provider: VisionProvider, image: Image.Image, api_key: str, model: str, provider_name: str) -> AnalysisResult:
         """Call provider with support for patched/mocked analyze_image in tests."""
@@ -512,7 +556,13 @@ class ApiClient:
         single = (self.config.get_api_key("gemini") or "").strip()
         return [(1, single)] if single else []
 
-    def _query_gemini_with_rotation(self, provider: VisionProvider, image: Image.Image, model: str) -> AnalysisResult:
+    def _query_gemini_with_rotation(
+        self,
+        provider: VisionProvider,
+        image: Image.Image,
+        model: str,
+        track_active_key: bool = True,
+    ) -> AnalysisResult:
         """Execute a Gemini vision request with sequential fallback across Key 1 -> Key 2 -> Key 3."""
         key_slots = self._get_gemini_key_slots()
         if not key_slots:
@@ -542,6 +592,9 @@ class ApiClient:
 
             total_duration += res.duration_sec
             if res.success and res.text:
+                res.key_slot = slot_num
+                if track_active_key:
+                    self._record_active_gemini_key(slot_num, res.model or model)
                 return res
 
             last_res = res
@@ -559,6 +612,8 @@ class ApiClient:
                     model=res.model or model,
                     duration_sec=total_duration,
                     retry_after=res.retry_after,
+                    status_code=res.status_code,
+                    key_slot=slot_num,
                 )
 
             if idx < total_keys - 1:
@@ -568,6 +623,7 @@ class ApiClient:
                 )
 
         assert last_res is not None
+        last_slot = attempts[-1][0] if attempts else None
         if len(attempts) == 1:
             return AnalysisResult(
                 success=False,
@@ -577,6 +633,8 @@ class ApiClient:
                 model=last_res.model or model,
                 duration_sec=total_duration,
                 retry_after=last_res.retry_after,
+                status_code=last_res.status_code,
+                key_slot=last_slot,
             )
 
         summary_msg = f"All {len(attempts)} configured Gemini API keys failed. Last error: {last_res.error_message}"
@@ -589,9 +647,11 @@ class ApiClient:
             model=last_res.model or model,
             duration_sec=total_duration,
             retry_after=last_res.retry_after,
+            status_code=last_res.status_code,
+            key_slot=last_slot,
         )
 
-    def query_with_details(self, image: Image.Image) -> AnalysisResult:
+    def query_with_details(self, image: Image.Image, track_active_key: bool = True) -> AnalysisResult:
         provider_name = self.config.ACTIVE_PROVIDER.lower()
         model = self.config.ACTIVE_MODEL
         provider = self.providers.get(provider_name)
@@ -619,7 +679,7 @@ class ApiClient:
 
         if provider and has_primary_key:
             if provider_name == "gemini":
-                res = self._query_gemini_with_rotation(provider, image, model)
+                res = self._query_gemini_with_rotation(provider, image, model, track_active_key=track_active_key)
             else:
                 logger.info(f"Querying active visual provider '{provider_name}' using model '{model}'")
                 res = self._call_provider_safe(provider, image, api_key, model, provider_name)
@@ -655,7 +715,7 @@ class ApiClient:
             if can_fallback:
                 logger.warning(f"Active provider '{provider_name}' failed. Triggering fallback provider '{fb_provider_name}' with model '{fb_model}'")
                 if fb_provider_name == "gemini":
-                    fb_res = self._query_gemini_with_rotation(fb_provider, image, fb_model)
+                    fb_res = self._query_gemini_with_rotation(fb_provider, image, fb_model, track_active_key=track_active_key)
                 else:
                     fb_res = self._call_provider_safe(fb_provider, image, fb_key, fb_model, fb_provider_name)
                 if fb_res.success and fb_res.text:

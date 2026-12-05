@@ -1,3 +1,4 @@
+import logging
 import threading
 import tkinter as tk
 import customtkinter as ctk
@@ -9,6 +10,8 @@ from config import config
 from services.diag_service import DiagnosticsService, DiagnosticReport, PhaseResult
 from services.env_service import DependencyService
 import core.safe as safe_mode
+
+logger = logging.getLogger("DiagnosticsView")
 
 _COLORS = {
     "bg":       "#0A0B10",
@@ -50,8 +53,11 @@ class DiagnosticsView(ctk.CTkFrame):
         self._running = False
         self._last_report: Optional[DiagnosticReport] = None
         self._phase_rows: dict = {}
+        self._key_cards: dict = {}
+        self._key_states: dict = {}
         self._dependency_service = DependencyService()
         self._build()
+        self._refresh_gemini_health_display()
 
     def _build(self) -> None:
         self.grid_rowconfigure(0, weight=0)
@@ -183,28 +189,34 @@ class DiagnosticsView(ctk.CTkFrame):
         scroll = ctk.CTkScrollableFrame(container, fg_color="transparent")
         scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 12))
         scroll.grid_columnconfigure(0, weight=1)
-        for idx, phase_name in enumerate(_PHASE_NAMES):
+        grid_row = 0
+        for phase_name in _PHASE_NAMES:
+            is_ai = phase_name == "AI Pipeline"
             row_frame = ctk.CTkFrame(
                 scroll,
                 fg_color="#0D0E15",
                 border_width=1,
-                border_color="#1A1C28",
-                corner_radius=8,
-                height=50
+                border_color=_COLORS["border"] if is_ai else "#1A1C28",
+                corner_radius=10 if is_ai else 8,
             )
-            row_frame.grid(row=idx, column=0, sticky="ew", padx=4, pady=3)
-            row_frame.grid_columnconfigure(1, weight=1)
+            row_frame.grid(row=grid_row, column=0, sticky="ew", padx=4, pady=2)
+            row_frame.grid_columnconfigure(0, weight=1)
+
+            phase_top = ctk.CTkFrame(row_frame, fg_color="transparent")
+            phase_top.grid(row=0, column=0, sticky="ew")
+            phase_top.grid_columnconfigure(1, weight=1)
+
             status_lbl = ctk.CTkLabel(
-                row_frame,
+                phase_top,
                 text="—",
                 font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
                 text_color=_COLORS["muted"],
-                width=70,
+                width=68,
                 anchor="center"
             )
-            status_lbl.grid(row=0, column=0, padx=(12, 8), pady=12)
-            text_col = ctk.CTkFrame(row_frame, fg_color="transparent")
-            text_col.grid(row=0, column=1, sticky="ew", pady=8)
+            status_lbl.grid(row=0, column=0, padx=(10, 6), pady=6)
+            text_col = ctk.CTkFrame(phase_top, fg_color="transparent")
+            text_col.grid(row=0, column=1, sticky="ew", pady=4)
             name_lbl = ctk.CTkLabel(
                 text_col,
                 text=phase_name,
@@ -222,14 +234,190 @@ class DiagnosticsView(ctk.CTkFrame):
                 wraplength=300
             )
             msg_lbl.pack(anchor="w")
-            row_frame.bind("<Button-1>", lambda e, pn=phase_name: self._on_phase_clicked(pn))
-            status_lbl.bind("<Button-1>", lambda e, pn=phase_name: self._on_phase_clicked(pn))
-            name_lbl.bind("<Button-1>", lambda e, pn=phase_name: self._on_phase_clicked(pn))
+            for w in (row_frame, phase_top, status_lbl, name_lbl):
+                w.bind("<Button-1>", lambda e, pn=phase_name: self._on_phase_clicked(pn))
             self._phase_rows[phase_name] = {
                 "row": row_frame,
                 "status": status_lbl,
                 "msg": msg_lbl
             }
+            if is_ai:
+                ctk.CTkFrame(row_frame, fg_color=_COLORS["border"], height=1).grid(
+                    row=1, column=0, sticky="ew", padx=10, pady=(2, 4)
+                )
+                self._build_gemini_health_monitor(row_frame, grid_row=2)
+            grid_row += 1
+
+    def _build_gemini_health_monitor(self, parent, grid_row: int) -> None:
+        """Build the Gemini 3-key health monitor subsection inside the AI Pipeline diagnostic card."""
+        monitor = ctk.CTkFrame(parent, fg_color="transparent")
+        monitor.grid(row=grid_row, column=0, sticky="ew", padx=8, pady=(0, 8))
+        monitor.grid_columnconfigure(0, weight=1)
+
+        # Subsection header + TEST ALL API KEYS button
+        top_bar = ctk.CTkFrame(monitor, fg_color="transparent")
+        top_bar.grid(row=0, column=0, sticky="ew", padx=2, pady=(2, 4))
+        top_bar.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            top_bar,
+            text="GEMINI API KEY HEALTH MONITOR",
+            font=ctk.CTkFont(family="Segoe UI Variable", size=11, weight="bold"),
+            text_color=_COLORS["accent"],
+            anchor="w",
+            wraplength=175,
+            justify="left"
+        ).grid(row=0, column=0, padx=(0, 8), sticky="w")
+        self._btn_test_all_keys = ctk.CTkButton(
+            top_bar,
+            text="TEST ALL API KEYS",
+            fg_color=_COLORS["accent"],
+            hover_color="#4F46E5",
+            height=26,
+            width=128,
+            corner_radius=8,
+            font=ctk.CTkFont(family="Segoe UI Variable", size=11, weight="bold"),
+            command=self._on_test_all_keys_clicked
+        )
+        self._btn_test_all_keys.grid(row=0, column=1, sticky="e")
+
+        # CURRENT ACTIVE API KEY info box
+        active_box = ctk.CTkFrame(
+            monitor,
+            fg_color="#12141C",
+            border_width=1,
+            border_color="#1E2130",
+            corner_radius=8
+        )
+        active_box.grid(row=1, column=0, sticky="ew", padx=2, pady=(0, 4))
+        active_box.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            active_box,
+            text="CURRENT ACTIVE API KEY",
+            font=ctk.CTkFont(family="Segoe UI Variable", size=10, weight="bold"),
+            text_color=_COLORS["muted"],
+            anchor="w"
+        ).grid(row=0, column=0, padx=8, pady=(4, 0), sticky="w")
+        self._lbl_active_key = ctk.CTkLabel(
+            active_box,
+            text="None yet (awaiting real request)",
+            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            text_color=_COLORS["text"],
+            anchor="w",
+            wraplength=260,
+            justify="left"
+        )
+        self._lbl_active_key.grid(row=1, column=0, padx=8, pady=(0, 4), sticky="ew")
+
+        # Overall Health Summary bar
+        summary_box = ctk.CTkFrame(
+            monitor,
+            fg_color="#0A0B10",
+            border_width=1,
+            border_color="#1A1C28",
+            corner_radius=8
+        )
+        summary_box.grid(row=2, column=0, sticky="ew", padx=2, pady=(0, 6))
+        summary_box.grid_columnconfigure(0, weight=1)
+        self._lbl_health_summary = ctk.CTkLabel(
+            summary_box,
+            text="Configured: 0/3 | Working: 0 | Rate Limited: 0\nInvalid: 0 | Unavailable: 0",
+            font=ctk.CTkFont(family="Consolas", size=10),
+            text_color=_COLORS["muted"],
+            anchor="w",
+            wraplength=270,
+            justify="left"
+        )
+        self._lbl_health_summary.grid(row=0, column=0, padx=8, pady=4, sticky="ew")
+
+        # Three individual key status cards
+        roles = {1: "Primary", 2: "Backup 1", 3: "Backup 2"}
+        for idx, slot_num in enumerate((1, 2, 3), start=3):
+            self._build_key_health_card(monitor, slot_num, roles[slot_num], idx)
+
+    def _build_key_health_card(self, parent, slot_num: int, role_label: str, grid_row: int) -> None:
+        card = ctk.CTkFrame(
+            parent,
+            fg_color="#12141C",
+            border_width=1,
+            border_color=_COLORS["border"],
+            corner_radius=8
+        )
+        card.grid(row=grid_row, column=0, sticky="ew", padx=2, pady=(0, 4))
+        card.grid_columnconfigure(0, weight=1)
+
+        header = ctk.CTkFrame(card, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=8, pady=(6, 2))
+        header.grid_columnconfigure(1, weight=1)
+
+        title_lbl = ctk.CTkLabel(
+            header,
+            text=f"API KEY {slot_num} ({role_label})",
+            font=ctk.CTkFont(family="Segoe UI Variable", size=11, weight="bold"),
+            text_color=_COLORS["text"],
+            anchor="w"
+        )
+        title_lbl.grid(row=0, column=0, sticky="w")
+
+        status_lbl = ctk.CTkLabel(
+            header,
+            text="NOT TESTED",
+            font=ctk.CTkFont(family="Consolas", size=10, weight="bold"),
+            text_color=_COLORS["muted"],
+            fg_color="#1A1C28",
+            corner_radius=6,
+            padx=6,
+            pady=1
+        )
+        status_lbl.grid(row=0, column=1, padx=6, sticky="e")
+
+        test_btn = ctk.CTkButton(
+            header,
+            text=f"Test Key {slot_num}",
+            fg_color="transparent",
+            border_width=1,
+            border_color=_COLORS["border"],
+            text_color=_COLORS["accent"],
+            hover_color="#1A1C28",
+            height=24,
+            width=76,
+            corner_radius=6,
+            font=ctk.CTkFont(family="Segoe UI Variable", size=11, weight="bold"),
+            command=lambda s=slot_num: self._on_test_key_clicked(s)
+        )
+        test_btn.grid(row=0, column=2, sticky="e")
+
+        meta_lbl = ctk.CTkLabel(
+            card,
+            text="Response Time: —   |   Last Tested: —",
+            font=ctk.CTkFont(family="Consolas", size=10),
+            text_color=_COLORS["muted"],
+            anchor="w"
+        )
+        meta_lbl.grid(row=1, column=0, padx=8, pady=(0, 4), sticky="ew")
+
+        err_lbl = ctk.CTkLabel(
+            card,
+            text="",
+            font=ctk.CTkFont(family="Segoe UI Variable", size=10),
+            text_color=_COLORS["fail"],
+            anchor="w",
+            wraplength=260,
+            justify="left"
+        )
+        err_lbl.grid(row=2, column=0, padx=8, pady=(0, 5), sticky="ew")
+        err_lbl.grid_remove()
+
+        card.bind("<Button-1>", lambda e, s=slot_num: self._show_key_detail(s))
+        title_lbl.bind("<Button-1>", lambda e, s=slot_num: self._show_key_detail(s))
+        meta_lbl.bind("<Button-1>", lambda e, s=slot_num: self._show_key_detail(s))
+
+        self._key_cards[slot_num] = {
+            "card": card,
+            "status": status_lbl,
+            "meta": meta_lbl,
+            "error": err_lbl,
+            "btn": test_btn,
+        }
 
     def _build_details_panel(self, parent) -> None:
         panel = ctk.CTkFrame(
@@ -315,6 +503,272 @@ class DiagnosticsView(ctk.CTkFrame):
         )
         self._btn_recheck_deps.grid(row=0, column=0, sticky="ew")
 
+    def _set_ai_action_buttons_state(self, state: str) -> None:
+        self._btn_run.configure(state=state)
+        self._btn_test_ai.configure(state=state)
+        if hasattr(self, "_btn_test_all_keys"):
+            self._btn_test_all_keys.configure(state=state)
+        for widgets in self._key_cards.values():
+            widgets["btn"].configure(state=state)
+
+    def on_show(self) -> None:
+        """Refresh active key status and un-tested configured/missing states when Diagnostics opens."""
+        self._refresh_gemini_health_display()
+
+    def _refresh_gemini_health_display(self) -> None:
+        svc = DiagnosticsService(auth_handler=self.auth_handler, session_token=self.session_token)
+        initial_states = svc.get_initial_gemini_key_states()
+        for item in initial_states:
+            slot = item["slot"]
+            existing = self._key_states.get(slot)
+            if existing is None:
+                self._key_states[slot] = item
+                self._update_key_card(item)
+            else:
+                # Re-sync if key presence changed in Preferences since last check
+                if existing.get("configured") != item["configured"] or existing.get("status") in ("NOT TESTED", "NOT CONFIGURED"):
+                    self._key_states[slot] = item
+                    self._update_key_card(item)
+        self._update_active_key_display()
+        self._update_health_summary()
+
+    def _update_active_key_display(self) -> None:
+        info = DiagnosticsService.get_active_gemini_key_status()
+        label = info.get("label", "None yet")
+        ts = info.get("timestamp", "")
+        if info.get("key_slot"):
+            text = f"{label} • {ts}" if ts else label
+            color = _COLORS["pass"]
+        else:
+            text = "None yet (awaiting real request)"
+            color = _COLORS["muted"]
+        self._lbl_active_key.configure(text=text, text_color=color)
+
+    def _update_health_summary(self) -> None:
+        ordered = [self._key_states[s] for s in (1, 2, 3) if s in self._key_states]
+        summary = DiagnosticsService.summarize_gemini_key_states(ordered)
+        self._lbl_health_summary.configure(
+            text=(
+                f"Configured: {summary['total_configured']}/3 | "
+                f"Working: {summary['working']} | "
+                f"Rate Limited: {summary['rate_limited']}\n"
+                f"Invalid: {summary['invalid']} | "
+                f"Unavailable: {summary['unavailable']}"
+            )
+        )
+
+    def _update_key_card(self, state: dict) -> None:
+        slot = state["slot"]
+        widgets = self._key_cards.get(slot)
+        if not widgets:
+            return
+
+        status = state.get("status", "NOT TESTED")
+        badge_colors = {
+            "WORKING": (_COLORS["pass"], "#0F2417"),
+            "RATE LIMITED": (_COLORS["warn"], "#241B08"),
+            "INVALID KEY": (_COLORS["fail"], "#261010"),
+            "CONNECTION ERROR": (_COLORS["fail"], "#261010"),
+            "TIMEOUT": (_COLORS["warn"], "#241B08"),
+            "SERVER ERROR": (_COLORS["warn"], "#241B08"),
+            "MODEL UNAVAILABLE": (_COLORS["fail"], "#261010"),
+            "INVALID REQUEST": (_COLORS["fail"], "#261010"),
+            "ERROR": (_COLORS["fail"], "#261010"),
+            "NOT CONFIGURED": (_COLORS["skip"], "#171821"),
+            "NOT TESTED": (_COLORS["muted"], "#1A1C28"),
+            "TESTING...": (_COLORS["accent"], "#181B30"),
+        }
+        fg_color, bg_color = badge_colors.get(status, (_COLORS["muted"], "#1A1C28"))
+        widgets["status"].configure(text=status, text_color=fg_color, fg_color=bg_color)
+
+        rt = state.get("response_time_ms")
+        rt_text = f"{rt} ms" if rt is not None else "—"
+        ts_text = state.get("tested_at") or "—"
+        widgets["meta"].configure(text=f"Response Time: {rt_text}   |   Last Tested: {ts_text}")
+
+        err_msg = state.get("error_message", "")
+        if err_msg and status not in ("WORKING", "NOT TESTED", "TESTING..."):
+            parts = [state.get("key_label", f"Key {slot}")]
+            if state.get("error_category"):
+                parts.append(state["error_category"])
+            if state.get("status_code") is not None:
+                parts.append(f"HTTP {state['status_code']}")
+            if state.get("tested_at"):
+                parts.append(state["tested_at"])
+            header_meta = " • ".join(parts)
+            widgets["error"].configure(
+                text=f"{header_meta}\n{err_msg}",
+                text_color=_COLORS["muted"] if status == "NOT CONFIGURED" else fg_color,
+            )
+            widgets["error"].grid()
+        else:
+            widgets["error"].configure(text="")
+            widgets["error"].grid_remove()
+
+    def _show_key_detail(self, slot_num: int) -> None:
+        state = self._key_states.get(slot_num)
+        if not state:
+            return
+        self._detail_box.configure(state="normal")
+        self._detail_box.delete("1.0", "end")
+        rt = state.get("response_time_ms")
+        rt_text = f"{rt} ms" if rt is not None else "—"
+        http_code = state.get("status_code")
+        lines = [
+            f"{state.get('title', f'API KEY {slot_num}')} HEALTH STATUS",
+            "=" * 48,
+            f"Key Identifier: {state.get('key_label', f'Key {slot_num}')}",
+            f"Health Status:  {state.get('status', 'NOT TESTED')}",
+            f"Response Time:  {rt_text}",
+            f"Last Tested:    {state.get('tested_at') or '—'}",
+        ]
+        if state.get("error_category"):
+            lines.append(f"Error Category: {state['error_category']}")
+        if http_code is not None:
+            lines.append(f"HTTP Status:    {http_code}")
+        if state.get("error_message"):
+            lines.extend(["-" * 48, f"Details:\n  {state['error_message']}"])
+        self._detail_box.insert("end", "\n".join(lines))
+        self._detail_box.configure(state="disabled")
+
+    def _on_test_key_clicked(self, slot_num: int) -> None:
+        if self._running:
+            return
+        toplevel = self.winfo_toplevel()
+        if not getattr(toplevel, "is_authenticated", False) and not safe_mode.is_active():
+            return
+        self._running = True
+        self._set_ai_action_buttons_state("disabled")
+        self._key_cards[slot_num]["btn"].configure(text="Testing...")
+        testing_state = dict(self._key_states.get(slot_num, {"slot": slot_num, "key_label": f"Key {slot_num}"}))
+        testing_state["status"] = "TESTING..."
+        testing_state["error_message"] = ""
+        self._update_key_card(testing_state)
+        threading.Thread(target=self._test_key_thread, args=(slot_num,), daemon=True).start()
+
+    def _test_key_thread(self, slot_num: int) -> None:
+        try:
+            svc = DiagnosticsService(auth_handler=self.auth_handler, session_token=self.session_token)
+            res = svc.test_gemini_key(slot_num)
+            self.after(0, lambda: self._on_test_key_complete(slot_num, res))
+        except Exception as e:
+            err = DiagnosticsService._sanitize_error_text(str(e))
+            self.after(0, lambda: self._on_test_key_error(slot_num, err))
+
+    def _on_test_key_complete(self, slot_num: int, res: dict) -> None:
+        self._running = False
+        self._key_cards[slot_num]["btn"].configure(text=f"Test Key {slot_num}")
+        self._set_ai_action_buttons_state("normal")
+        self._key_states[slot_num] = res
+        self._update_key_card(res)
+        self._update_health_summary()
+        self._update_active_key_display()
+        self._show_key_detail(slot_num)
+
+    def _on_test_key_error(self, slot_num: int, error: str) -> None:
+        self._running = False
+        self._key_cards[slot_num]["btn"].configure(text=f"Test Key {slot_num}")
+        self._set_ai_action_buttons_state("normal")
+        err_state = {
+            "slot": slot_num,
+            "title": f"API KEY {slot_num}",
+            "key_label": f"Key {slot_num}",
+            "configured": True,
+            "status": "ERROR",
+            "response_time_ms": None,
+            "tested_at": "",
+            "error_category": "EXCEPTION",
+            "status_code": None,
+            "error_message": error,
+        }
+        self._key_states[slot_num] = err_state
+        self._update_key_card(err_state)
+        self._update_health_summary()
+        self._show_key_detail(slot_num)
+
+    def _on_test_all_keys_clicked(self) -> None:
+        if self._running:
+            return
+        toplevel = self.winfo_toplevel()
+        if not getattr(toplevel, "is_authenticated", False) and not safe_mode.is_active():
+            return
+        self._running = True
+        self._set_ai_action_buttons_state("disabled")
+        self._btn_test_all_keys.configure(text="TESTING KEYS...")
+        for slot_num in (1, 2, 3):
+            testing_state = dict(self._key_states.get(slot_num, {"slot": slot_num, "key_label": f"Key {slot_num}"}))
+            testing_state["status"] = "TESTING..."
+            testing_state["error_message"] = ""
+            self._update_key_card(testing_state)
+        self._detail_box.configure(state="normal")
+        self._detail_box.delete("1.0", "end")
+        self._detail_box.insert("end", "Testing Gemini API Keys 1, 2, and 3 individually...\n")
+        self._detail_box.configure(state="disabled")
+        threading.Thread(target=self._test_all_keys_thread, daemon=True).start()
+
+    def _test_all_keys_thread(self) -> None:
+        try:
+            svc = DiagnosticsService(auth_handler=self.auth_handler, session_token=self.session_token)
+
+            def _on_each(slot_num: int, res: dict) -> None:
+                self.after(0, lambda s=slot_num, r=res: self._on_all_keys_progress(s, r))
+
+            bundle = svc.test_all_gemini_keys(progress_callback=_on_each)
+            self.after(0, lambda: self._on_test_all_keys_complete(bundle))
+        except Exception as e:
+            err = DiagnosticsService._sanitize_error_text(str(e))
+            self.after(0, lambda: self._on_test_all_keys_error(err))
+
+    def _on_all_keys_progress(self, slot_num: int, res: dict) -> None:
+        self._key_states[slot_num] = res
+        self._update_key_card(res)
+        self._update_health_summary()
+
+    def _on_test_all_keys_complete(self, bundle: dict) -> None:
+        self._running = False
+        self._btn_test_all_keys.configure(text="TEST ALL API KEYS")
+        self._set_ai_action_buttons_state("normal")
+        for res in bundle.get("keys", []):
+            self._key_states[res["slot"]] = res
+            self._update_key_card(res)
+        self._update_health_summary()
+        self._update_active_key_display()
+
+        summary = bundle.get("summary", {})
+        active = bundle.get("active_key", {})
+        lines = [
+            "GEMINI API KEY HEALTH SUMMARY",
+            "=" * 48,
+            f"Total Configured: {summary.get('total_configured', 0)}/3",
+            f"Working:          {summary.get('working', 0)}",
+            f"Rate Limited:     {summary.get('rate_limited', 0)}",
+            f"Invalid Keys:     {summary.get('invalid', 0)}",
+            f"Unavailable:      {summary.get('unavailable', 0)}",
+            f"Active Real Key:  {active.get('label', 'None yet')}",
+            "-" * 48,
+        ]
+        for res in bundle.get("keys", []):
+            rt = f"{res['response_time_ms']} ms" if res.get("response_time_ms") is not None else "—"
+            line = f"{res['key_label']}: {res['status']} ({rt})"
+            if res.get("status_code") is not None:
+                line += f" [HTTP {res['status_code']}]"
+            lines.append(line)
+            if res.get("error_message") and res["status"] != "WORKING":
+                lines.append(f"  -> {res['error_message']}")
+        self._detail_box.configure(state="normal")
+        self._detail_box.delete("1.0", "end")
+        self._detail_box.insert("end", "\n".join(lines))
+        self._detail_box.configure(state="disabled")
+
+    def _on_test_all_keys_error(self, error: str) -> None:
+        self._running = False
+        self._btn_test_all_keys.configure(text="TEST ALL API KEYS")
+        self._set_ai_action_buttons_state("normal")
+        self._detail_box.configure(state="normal")
+        self._detail_box.delete("1.0", "end")
+        self._detail_box.insert("end", f"Test All API Keys Failed:\n\n{error}")
+        self._detail_box.configure(state="disabled")
+
     def _on_run_clicked(self) -> None:
         if self._running:
             return
@@ -327,8 +781,8 @@ class DiagnosticsView(ctk.CTkFrame):
 
     def _run_diagnostics(self) -> None:
         self._running = True
-        self._btn_run.configure(text="Running...", state="disabled")
-        self._btn_test_ai.configure(state="disabled")
+        self._set_ai_action_buttons_state("disabled")
+        self._btn_run.configure(text="Running...")
         self._btn_copy.configure(state="disabled")
         self._btn_open_log.configure(state="disabled")
         self._lbl_overall.configure(text="", text_color=_COLORS["muted"])
@@ -356,8 +810,8 @@ class DiagnosticsView(ctk.CTkFrame):
         if not getattr(toplevel, "is_authenticated", False) and not safe_mode.is_active():
             return
         self._running = True
-        self._btn_test_ai.configure(text="Testing AI...", state="disabled")
-        self._btn_run.configure(state="disabled")
+        self._set_ai_action_buttons_state("disabled")
+        self._btn_test_ai.configure(text="Testing AI...")
         self._btn_copy.configure(state="disabled")
         self._btn_open_log.configure(state="disabled")
         self._update_phase_row("AI Pipeline", "running", "Sending minimal test request...")
@@ -381,10 +835,12 @@ class DiagnosticsView(ctk.CTkFrame):
 
     def _on_test_ai_complete(self, res: dict) -> None:
         self._running = False
-        self._btn_test_ai.configure(text="Test AI Request", state="normal")
-        self._btn_run.configure(text="Run Full Diagnostic", state="normal")
+        self._btn_test_ai.configure(text="Test AI Request")
+        self._btn_run.configure(text="Run Full Diagnostic")
+        self._set_ai_action_buttons_state("normal")
         self._btn_copy.configure(state="normal")
         self._btn_open_log.configure(state="normal")
+        self._update_active_key_display()
 
         status = res.get("status", "Unknown")
         provider = res.get("provider", config.ACTIVE_PROVIDER)
@@ -426,8 +882,9 @@ class DiagnosticsView(ctk.CTkFrame):
 
     def _on_test_ai_error(self, error: str) -> None:
         self._running = False
-        self._btn_test_ai.configure(text="Test AI Request", state="normal")
-        self._btn_run.configure(text="Run Full Diagnostic", state="normal")
+        self._btn_test_ai.configure(text="Test AI Request")
+        self._btn_run.configure(text="Run Full Diagnostic")
+        self._set_ai_action_buttons_state("normal")
         self._btn_copy.configure(state="normal")
         self._btn_open_log.configure(state="normal")
         self._update_phase_row("AI Pipeline", "fail", f"Test error: {error}")
@@ -458,10 +915,11 @@ class DiagnosticsView(ctk.CTkFrame):
 
     def _on_diagnostics_complete(self, report: DiagnosticReport) -> None:
         self._running = False
-        self._btn_run.configure(text="Run Full Diagnostic", state="normal")
-        self._btn_test_ai.configure(state="normal")
+        self._btn_run.configure(text="Run Full Diagnostic")
+        self._set_ai_action_buttons_state("normal")
         self._btn_copy.configure(state="normal")
         self._btn_open_log.configure(state="normal")
+        self._update_active_key_display()
         for phase in report.phases:
             self._update_phase_row(phase.phase, phase.status, phase.message)
         if report.overall == "pass":
@@ -479,8 +937,8 @@ class DiagnosticsView(ctk.CTkFrame):
 
     def _on_diagnostics_error(self, error: str) -> None:
         self._running = False
-        self._btn_run.configure(text="Run Full Diagnostic", state="normal")
-        self._btn_test_ai.configure(state="normal")
+        self._btn_run.configure(text="Run Full Diagnostic")
+        self._set_ai_action_buttons_state("normal")
         self._lbl_overall.configure(text=f"ERROR: {error}", text_color=_COLORS["fail"])
 
     def _on_phase_clicked(self, phase_name: str) -> None:
